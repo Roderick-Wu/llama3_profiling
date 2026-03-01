@@ -1,0 +1,5 @@
+venv/
+__pycache__/
+*.pyc
+profiler_output/
+.env
