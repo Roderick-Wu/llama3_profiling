@@ -36,14 +36,10 @@
 #define TILE_N 16
 #define TILE_K 32
 
-// ── Kernel: per-token int8 quantization ─────────────────────────────────────
-// Quantizes each row of fp32/bf16 input to int8 with per-row absmax scale.
-// scale[i] = max(abs(X[i,:])) / 127.0
-// X_int8[i,j] = round(X[i,j] / scale[i])
 __global__ void quantize_per_token_bf16(
-        const __nv_bfloat16* __restrict__ X,   // [M, K] input
-        int8_t* __restrict__ X_int8,            // [M, K] output
-        float* __restrict__ scales,             // [M] output scales
+        const __nv_bfloat16* __restrict__ X, 
+        int8_t* __restrict__ X_int8, 
+        float* __restrict__ scales, 
         int M, int K) {
     int row = blockIdx.x;
     if (row >= M) return;
@@ -51,8 +47,6 @@ __global__ void quantize_per_token_bf16(
     const __nv_bfloat16* row_ptr = X + row * K;
     int8_t* out_ptr = X_int8 + row * K;
 
-    // Find absmax across the row (one thread per row for simplicity)
-    // In a production kernel you'd parallel-reduce across threads
     float absmax = 0.0f;
     for (int j = threadIdx.x; j < K; j += blockDim.x) {
         float val = __bfloat162float(row_ptr[j]);
@@ -83,21 +77,15 @@ __global__ void quantize_per_token_bf16(
     }
 }
 
-// ── Kernel: int8 GEMM with DP4A → bf16 output ───────────────────────────────
-// Computes C = (A @ B.T) * outer(scales_a, scales_b)
-//
-// Thread block: (TILE_N, TILE_M) each thread computes one C[row, col]
-// Grid: ((N + TILE_N - 1) / TILE_N, (M + TILE_M - 1) / TILE_M)
 __global__ void int8_gemm_dp4a(
-        const int8_t* __restrict__ A,          // [M, K] quantized activations
-        const int8_t* __restrict__ B,          // [N, K] quantized weights (W.T stored as [N,K])
-        __nv_bfloat16* __restrict__ C,         // [M, N] output
-        const float* __restrict__ scales_a,    // [M] per-token activation scales
-        const float* __restrict__ scales_b,    // [N] per-channel weight scales
+        const int8_t* __restrict__ A, 
+        const int8_t* __restrict__ B, 
+        __nv_bfloat16* __restrict__ C, 
+        const float* __restrict__ scales_a, 
+        const float* __restrict__ scales_b, 
         int M, int N, int K) {
-    // Shared memory tiles: int8, so small footprint
-    __shared__ int8_t tileA[TILE_M][TILE_K];  // 16 × 32 = 512 bytes
-    __shared__ int8_t tileB[TILE_N][TILE_K];  // 16 × 32 = 512 bytes
+    __shared__ int8_t tileA[TILE_M][TILE_K]; 
+    __shared__ int8_t tileB[TILE_N][TILE_K]; 
 
     int row = blockIdx.y * TILE_M + threadIdx.y;
     int col = blockIdx.x * TILE_N + threadIdx.x;
@@ -106,8 +94,6 @@ __global__ void int8_gemm_dp4a(
     // Sweep across K in TILE_K-wide strips
     for (int k0 = 0; k0 < K; k0 += TILE_K) {
 
-        // --- Load tile A: row=threadIdx.y, col_in_K=threadIdx.x ---
-        // Each thread loads one element, collaboratively filling the tile
         #pragma unroll
         for (int load = 0; load < TILE_K; load += TILE_N) {
             int k = k0 + load + threadIdx.x;
@@ -145,13 +131,8 @@ __global__ void int8_gemm_dp4a(
     }
 }
 
-// ── C interface for Python ctypes / torch.utils.cpp_extension ───────────────
 extern "C" {
 
-// Launch quantize_per_token kernel
-// X_bf16: raw device pointer to [M, K] bf16 tensor
-// X_int8: raw device pointer to [M, K] int8 output
-// scales: raw device pointer to [M] float32 scales output
 void launch_quantize_per_token(
         const void* X_bf16, void* X_int8, float* scales,
         int M, int K, cudaStream_t stream ) {
@@ -165,10 +146,6 @@ void launch_quantize_per_token(
     );
 }
 
-// Launch int8 GEMM kernel
-// A: [M, K] int8 activations
-// B: [N, K] int8 weights (row-major, each row = one output channel)
-// C: [M, N] bf16 output
 void launch_int8_gemm(
         const void* A, const void* B, void* C,
         const float* scales_a, const float* scales_b,
@@ -184,4 +161,4 @@ void launch_int8_gemm(
     );
 }
 
-} // extern "C"
+}
