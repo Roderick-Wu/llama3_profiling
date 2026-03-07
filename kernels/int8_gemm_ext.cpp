@@ -2,7 +2,6 @@
 #include <cuda_runtime.h>
 #include <c10/cuda/CUDAStream.h>
 
-// Forward declarations from int8_gemm.cu
 extern "C" {
 void launch_quantize_per_token(const void* X_bf16, void* X_int8, float* scales,
                                 int M, int K, cudaStream_t stream);
@@ -13,15 +12,13 @@ void launch_int8_gemm(const void* A, const void* B, void* C,
 }
 
 torch::Tensor quantize_and_gemm(
-    const torch::Tensor& X,         // [M, K] bf16 activations
-    const torch::Tensor& W_int8,    // [N, K] int8 weights
-    torch::Tensor& Y,               // [M, N] bf16 output (pre-allocated)
-    torch::Tensor& X_int8,          // [M, K] int8 temp (pre-allocated)
-    torch::Tensor& scale_x,         // [M]    float32 temp (pre-allocated)
-    const torch::Tensor& scale_w,   // [N]    float32 weight scales
-    int M, int N, int K
-)
-{
+        const torch::Tensor& X,         // [M, K] bf16 activations
+        const torch::Tensor& W_int8,    // [N, K] int8 weights
+        torch::Tensor& Y,               // [M, N] bf16 output (pre-allocated)
+        torch::Tensor& X_int8,          // [M, K] int8 temp (pre-allocated)
+        torch::Tensor& scale_x,         // [M]    float32 temp (pre-allocated)
+        const torch::Tensor& scale_w,   // [N]    float32 weight scales
+        int M, int N, int K) {
     TORCH_CHECK(X.is_cuda(), "X must be on CUDA");
     TORCH_CHECK(W_int8.is_cuda(), "W_int8 must be on CUDA");
     TORCH_CHECK(X.dtype() == torch::kBFloat16, "X must be bfloat16");
@@ -52,11 +49,9 @@ torch::Tensor quantize_and_gemm(
 
 // Direct access to quantize-only (useful for debugging)
 void quantize_per_token(
-    const torch::Tensor& X,
-    torch::Tensor& X_int8,
-    torch::Tensor& scales
-)
-{
+        const torch::Tensor& X,
+        torch::Tensor& X_int8,
+        torch::Tensor& scales ) {
     TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kBFloat16);
     int M = X.size(0), K = X.size(1);
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();

@@ -21,8 +21,6 @@
  *   scales_a: [M]  — per-token activation scales (float32)
  *   scales_b: [N]  — per-channel weight scales (float32)
  *
- * Compile:
- *   nvcc -O3 -arch=sm_86 -shared -Xcompiler -fPIC int8_gemm.cu -o int8_gemm.so
  */
 
 #include <cuda.h>
@@ -43,11 +41,10 @@
 // scale[i] = max(abs(X[i,:])) / 127.0
 // X_int8[i,j] = round(X[i,j] / scale[i])
 __global__ void quantize_per_token_bf16(
-    const __nv_bfloat16* __restrict__ X,   // [M, K] input
-    int8_t* __restrict__ X_int8,            // [M, K] output
-    float* __restrict__ scales,             // [M] output scales
-    int M, int K
-) {
+        const __nv_bfloat16* __restrict__ X,   // [M, K] input
+        int8_t* __restrict__ X_int8,            // [M, K] output
+        float* __restrict__ scales,             // [M] output scales
+        int M, int K) {
     int row = blockIdx.x;
     if (row >= M) return;
 
@@ -92,13 +89,12 @@ __global__ void quantize_per_token_bf16(
 // Thread block: (TILE_N, TILE_M) each thread computes one C[row, col]
 // Grid: ((N + TILE_N - 1) / TILE_N, (M + TILE_M - 1) / TILE_M)
 __global__ void int8_gemm_dp4a(
-    const int8_t* __restrict__ A,          // [M, K] quantized activations
-    const int8_t* __restrict__ B,          // [N, K] quantized weights (W.T stored as [N,K])
-    __nv_bfloat16* __restrict__ C,         // [M, N] output
-    const float* __restrict__ scales_a,    // [M] per-token activation scales
-    const float* __restrict__ scales_b,    // [N] per-channel weight scales
-    int M, int N, int K
-) {
+        const int8_t* __restrict__ A,          // [M, K] quantized activations
+        const int8_t* __restrict__ B,          // [N, K] quantized weights (W.T stored as [N,K])
+        __nv_bfloat16* __restrict__ C,         // [M, N] output
+        const float* __restrict__ scales_a,    // [M] per-token activation scales
+        const float* __restrict__ scales_b,    // [N] per-channel weight scales
+        int M, int N, int K) {
     // Shared memory tiles: int8, so small footprint
     __shared__ int8_t tileA[TILE_M][TILE_K];  // 16 × 32 = 512 bytes
     __shared__ int8_t tileB[TILE_N][TILE_K];  // 16 × 32 = 512 bytes
@@ -157,9 +153,8 @@ extern "C" {
 // X_int8: raw device pointer to [M, K] int8 output
 // scales: raw device pointer to [M] float32 scales output
 void launch_quantize_per_token(
-    const void* X_bf16, void* X_int8, float* scales,
-    int M, int K, cudaStream_t stream
-) {
+        const void* X_bf16, void* X_int8, float* scales,
+        int M, int K, cudaStream_t stream ) {
     dim3 grid(M);
     dim3 block(min(K, 256));
     quantize_per_token_bf16<<<grid, block, 0, stream>>>(
@@ -175,10 +170,9 @@ void launch_quantize_per_token(
 // B: [N, K] int8 weights (row-major, each row = one output channel)
 // C: [M, N] bf16 output
 void launch_int8_gemm(
-    const void* A, const void* B, void* C,
-    const float* scales_a, const float* scales_b,
-    int M, int N, int K, cudaStream_t stream
-) {
+        const void* A, const void* B, void* C,
+        const float* scales_a, const float* scales_b,
+        int M, int N, int K, cudaStream_t stream) {
     dim3 grid((N + TILE_N - 1) / TILE_N, (M + TILE_M - 1) / TILE_M);
     dim3 block(TILE_N, TILE_M);
     int8_gemm_dp4a<<<grid, block, 0, stream>>>(
