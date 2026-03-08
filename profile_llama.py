@@ -31,6 +31,7 @@ import torch.cuda
 from torch.profiler import profile, record_function, ProfilerActivity
 
 from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from kernels.bf16_model import load_custom_bf16_model
 import sys
 sys.path.insert(0, str(Path(__file__).parent))
 
@@ -105,12 +106,15 @@ def profile_forward(model, inputs, label: str, output_dir: Path):
     torch.cuda.synchronize()
 
     # Profile
+    # NOTE: profile_memory=True and with_flops=True are intentionally disabled.
+    # They instrument every CUDA allocation via memory hooks, which corrupts the
+    # CUDA context when combined with SDPA (scaled dot product attention) in
+    # newer versions of transformers. GPU memory is tracked separately via
+    # gpu_memory_tracker() / torch.cuda.max_memory_allocated().
     with profile(
         activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
         record_shapes=True,
-        profile_memory=True,
         with_stack=True,
-        with_flops=True,
     ) as prof:
         with record_function(f"forward_{label}"):
             with torch.no_grad():
@@ -140,10 +144,10 @@ def profile_forward(model, inputs, label: str, output_dir: Path):
 
 # ── Model Loaders ────────────────────────────────────────────────────────
 
-def load_bf16_model():
+def load_bf16_def_model():
     """Load model in bf16 (baseline)."""
     print("\n" + "=" * 60)
-    print("Loading bf16 baseline model...")
+    print("Loading bf16 baseline (HuggingFace default) model...")
     print("=" * 60)
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_PATH,
@@ -152,6 +156,11 @@ def load_bf16_model():
     )
     model.eval()
     return model
+
+
+def load_bf16_custom_model():
+    """Load bf16 model with all ops replaced by custom CUDA kernels."""
+    return load_custom_bf16_model(MODEL_PATH)
 
 
 def load_int8_model():
@@ -305,12 +314,16 @@ def load_w8a8_model():
 # ── Main ─────────────────────────────────────────────────────────────────
 
 VARIANTS = {
-    "bf16":  load_bf16_model,
-    "int8":  load_int8_model,
+    # ── Baselines ────────────────────────────────────────────────────────
+    "def":   load_bf16_def_model,      # HuggingFace bf16, no modifications
+    # ── Custom CUDA kernels ──────────────────────────────────────────────
+    "bf16":  load_bf16_custom_model,   # same weights, hand-written CUDA kernels
+    # ── Quantized (bitsandbytes / quanto) ───────────────────────────────
+    #"int8": load_int8_model,
     #"int4": load_int4_model,
     #"fp8":  load_fp8_model,
     #"fp4":  load_fp4_model,
-    "w8a8":  load_w8a8_model,
+    #"w8a8": load_w8a8_model,
 }
 
 
@@ -367,7 +380,17 @@ def print_summary_table(all_results):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Profile Llama-3.2-1B variants")
+    parser = argparse.ArgumentParser(
+        description="Profile Llama-3.2-1B variants",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Variant keys:
+  def   — HuggingFace bf16 baseline (no modifications)
+  bf16  — Custom hand-written CUDA kernels (bf16 weights)
+  int8  — bitsandbytes LLM.int8() W8A16 quantization
+  w8a8  — Custom DP4A W8A8 int8 GEMM kernel
+"""
+    )
     parser.add_argument("--variants", nargs="+", default=list(VARIANTS.keys()),
                         choices=list(VARIANTS.keys()),
                         help="Which variants to profile")

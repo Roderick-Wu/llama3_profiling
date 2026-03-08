@@ -1,12 +1,13 @@
 #include <cuda_runtime.h>
+#include <float.h>
 #define THREADS_PER_BLOCK 256
-//thisf shtis fkljs
 
 __global__ void max_kernel(const float* input, float* max, int N) {
     __shared__ float sdata[THREADS_PER_BLOCK];
     uint idx = blockIdx.x*blockDim.x + threadIdx.x;
 
-    float x = -std::numeric_limits<float>::infinity();
+    //float x = -std::numeric_limits<float>::infinity();
+    float x = -FLT_MAX;
     if (idx < N) x = input[idx];
 
     sdata[threadIdx.x] = x;
@@ -28,7 +29,8 @@ __global__ void exp_sum_kernel(const float* input, float* output, float* partial
     __shared__ float sdata[THREADS_PER_BLOCK];
     uint idx = blockIdx.x*blockDim.x + threadIdx.x;
 
-    float x = -std::numeric_limits<float>::infinity();
+    //float x = -std::numeric_limits<float>::infinity();
+    float x = -FLT_MAX;
     if (threadIdx.x == 0) sdata[0] = max[0];
     if (idx < N) x = input[idx] - sdata[0];
 
@@ -120,5 +122,3 @@ extern "C" void solve(const float* input, float* output, int N) {
     cudaFree(partial_exp_sums_in);
     cudaFree(partial_exp_sums_out);
 }
-:w
-
