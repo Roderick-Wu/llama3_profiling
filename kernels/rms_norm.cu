@@ -16,15 +16,6 @@
  *   gamma : [2048]     bfloat16   (learnable weight, called "weight" in HF)
  *   y     : [M, 2048]  bfloat16   (output)
  *
- * Kernel design:
- *   One thread block per row (one token per block).
- *   Each thread handles multiple elements (stride = blockDim.x).
- *   Two passes over the row:
- *     Pass 1: compute sum-of-squares, reduce to scalar via shared memory
- *     Pass 2: normalize and scale each element
- *   Accumulate in float32 to avoid bf16 precision loss in the reduction.
- *
- * Thread block size: 256 or 512 threads (hidden_dim=2048 is divisible by both)
  */
 
 #include <cuda_runtime.h>

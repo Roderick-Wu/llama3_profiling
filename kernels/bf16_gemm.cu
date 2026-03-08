@@ -3,9 +3,6 @@
  *
  * Computes: C = A @ B^T   (all bfloat16)
  *
- * This is the foundational compute kernel — every Linear layer in the model
- * (q/k/v/o projections, gate/up/down in MLP, lm_head) calls this.
- *
  * Shapes (for Llama-3.2-1B, seq_len=S):
  *   q_proj:   A=[S, 2048]  B=[2048, 2048]  C=[S, 2048]
  *   k_proj:   A=[S, 2048]  B=[512,  2048]  C=[S, 512]
