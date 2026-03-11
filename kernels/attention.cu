@@ -32,6 +32,8 @@
 #include <float.h>
 #include <math.h>
 
+//keeping ai doctrings for these
+
 // ---------------------------------------------------------------------------
 // Kernel 1: gqa_score
 //   Compute scores[b, h, q, :] = Q[b, h, q, :] @ K[b, h/groups, :, :].T / sqrt(head_dim)
@@ -46,24 +48,32 @@ __global__ void gqa_score(
         int B, int H, int Hkv, int S, int D,
         float scale)   // 1.0f / sqrtf(D)
 {
-    // TODO: implement QK^T attention score computation with causal mask.
-    //
-    // One thread block per (batch b, head h, query position q):
-    //   b = blockIdx.z
-    //   h = blockIdx.y
-    //   q = blockIdx.x
-    //   kv_head = h / (H / Hkv)     ← GQA grouping
-    //
-    // Each thread computes one score: dot(Q[b,h,q,:], K[b,kv_head,k,:]) for some k.
-    //   Use a stride loop over k if blockDim.x < S.
-    //   Accumulate dot product in float32.
-    //
-    // Causal mask:
-    //   scores[b, h, q, k] = (k > q) ? -FLT_MAX : acc * scale;
-    //
-    // Output:
-    //   float* row = scores + ((b*H + h)*S + q)*S;
-    //   row[k] = result;
+    // a block is responsible for one query vector -- one token in a head
+    int b = blockIdx.z;
+    int h = blockIdx.y;
+    int q = blockIdx.x;                // query position
+    int h_kv = h / (H / Hkv);          // GQA: map Q head → KV head
+
+    // block level
+    // each batch for a z (from all batches), each head for a y, each token for an x
+
+    // Pointers to Q[b, h, q, :] and K[b, kv_head, :, :]
+    const __nv_bfloat16* q_row = Q + ((b * H  + h   ) * S + q) * D;
+    const __nv_bfloat16* k_mat = K + (b * Hkv + h_kv) * S *      D;
+    float*                 out = scores + ((b * H + h) * S + q) * S;
+
+    // Stride loop: each thread owns one or more key positions k
+    // tile this later?
+    for (int k = threadIdx.x; k < S; k += blockDim.x) {
+        // Dot product Q[b,h,q,:] \cdot K[b,kv_head,k,:] in float32
+        float acc = 0.0f;
+        const __nv_bfloat16* k_row = k_mat + k * D;
+        for (int d = 0; d < D; d++) {
+            acc += __bfloat162float(q_row[d]) * __bfloat162float(k_row[d]);
+        }
+        // Causal mask: future positions get -inf
+        out[k] = (k > q) ? -FLT_MAX : acc * scale;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -75,18 +85,48 @@ __global__ void softmax_rows_inplace(
         float* __restrict__ scores,
         int B, int H, int S)
 {
-    // TODO: implement numerically stable softmax.
-    //
-    // One thread block per row (one (b, h, q) triple):
-    //   row index = blockIdx.x
-    //   float* row = scores + blockIdx.x * S
-    //
-    // Standard 3-pass approach:
-    //   Pass 1: find max via shared memory tree-reduce
-    //   Pass 2: compute exp(x - max) and sum, store exp in place
-    //   Pass 3: divide each element by sum
-    //
-    // Or online (2-pass) Softmax — your choice.
+    // One block per (b, h, q) row; shared memory sized to blockDim.x
+    extern __shared__ float sdata[];
+
+    float* row = scores + blockIdx.x * S;
+
+    // ── Pass 1: parallel max reduction ──────────────────────────────────────
+    float thread_max = -FLT_MAX;
+    for (int i = threadIdx.x; i < S; i += blockDim.x)
+        thread_max = fmaxf(thread_max, row[i]);
+
+    sdata[threadIdx.x] = thread_max;
+    __syncthreads();
+    for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset)
+            sdata[threadIdx.x] = fmaxf(sdata[threadIdx.x], sdata[threadIdx.x + offset]);
+        __syncthreads();
+    }
+    float row_max = sdata[0];
+    __syncthreads();
+
+    // ── Pass 2: exp(x - max) and sum reduction ───────────────────────────────
+    float thread_sum = 0.0f;
+    for (int i = threadIdx.x; i < S; i += blockDim.x) {
+        float e = expf(row[i] - row_max);
+        row[i]     = e;             // write exp in-place for pass 3
+        thread_sum += e;
+    }
+
+    sdata[threadIdx.x] = thread_sum;
+    __syncthreads();
+    for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+        if (threadIdx.x < offset)
+            sdata[threadIdx.x] += sdata[threadIdx.x + offset];
+        __syncthreads();
+    }
+    float row_sum = sdata[0];
+    __syncthreads();
+
+    // ── Pass 3: normalize ────────────────────────────────────────────────────
+    float inv_sum = 1.0f / row_sum;
+    for (int i = threadIdx.x; i < S; i += blockDim.x)
+        row[i] *= inv_sum;
 }
 
 // ---------------------------------------------------------------------------
@@ -103,20 +143,23 @@ __global__ void gqa_context(
         __nv_bfloat16*       __restrict__ out,     // [B, H,   S, D]
         int B, int H, int Hkv, int S, int D)
 {
-    // TODO: implement attention output (probs @ V).
-    //
-    // One thread block per (batch b, head h, query position q):
-    //   b = blockIdx.z
-    //   h = blockIdx.y
-    //   q = blockIdx.x
-    //   kv_head = h / (H / Hkv)
-    //
-    // Each thread computes one head_dim element d:
-    //   out[b, h, q, d] = sum_k( probs[b, h, q, k] * V[b, kv_head, k, d] )
-    //
-    // Load probs row: probs + ((b*H + h)*S + q)*S     (length S)
-    // Load V slice:   V + (b*Hkv + kv_head)*S*D       (stride with k)
-    // Write: out + ((b*H + h)*S + q)*D + d
+    int b       = blockIdx.z;
+    int h       = blockIdx.y;
+    int q       = blockIdx.x;
+    int kv_head = h / (H / Hkv);   // GQA: map Q head → KV head
+
+    const float*         prob_row = probs + ((b * H      + h      ) * S + q) * S;
+    const __nv_bfloat16* v_mat   = V     +  (b * Hkv    + kv_head ) * S * D;
+    __nv_bfloat16*       out_row = out   + ((b * H      + h      ) * S + q) * D;
+
+    // Stride loop: each thread owns one or more output dimensions d
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < S; k++) {
+            acc += prob_row[k] * __bfloat162float(v_mat[k * D + d]);
+        }
+        out_row[d] = __float2bfloat16(acc);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -46,49 +46,39 @@
 #include <stdint.h>
 #include <math.h>
 
-// ---------------------------------------------------------------------------
-// Kernel: apply_rope_bf16
-//   x   : [batch, seq, num_heads, head_dim]  bfloat16, row-major
-//   cos : [seq, head_dim/2]                  float32
-//   sin : [seq, head_dim/2]                  float32
-// Modified in-place.
-// ---------------------------------------------------------------------------
 __global__ void apply_rope_bf16(
         __nv_bfloat16* __restrict__ x,
         const float*   __restrict__ cos_table,
         const float*   __restrict__ sin_table,
         int batch, int seq_len, int num_heads, int head_dim)
 {
-    // TODO: implement RoPE here.
-    //
-    // Global thread index layout (one thread per pair per head per position per batch):
-    //   Each thread handles one (i) pair, i.e. elements [2i] and [2i+1].
-    //   Total threads = batch * seq_len * num_heads * (head_dim / 2)
-    //
-    // Suggested indexing:
-    //   int pair   = threadIdx.x + blockIdx.x * blockDim.x;  // which d/2 pair
-    //   int head   = blockIdx.y;                              // which head
-    //   int pos    = blockIdx.z % seq_len;                    // sequence position
-    //   int batch  = blockIdx.z / seq_len;                    // batch
-    //
-    // Load:
-    //   int base = ((b * seq_len + pos) * num_heads + head) * head_dim;
-    //   float x0 = __bfloat162float(x[base + 2*pair]);
-    //   float x1 = __bfloat162float(x[base + 2*pair + 1]);
-    //   float c  = cos_table[pos * (head_dim/2) + pair];
-    //   float s  = sin_table[pos * (head_dim/2) + pair];
-    //
-    // Rotate:
-    //   x[base + 2*pair]     = __float2bfloat16(x0*c - x1*s);
-    //   x[base + 2*pair + 1] = __float2bfloat16(x0*s + x1*c);
+    int half_dim = head_dim / 2;
+
+    // block level:
+    // each token (from b*seq_len) to a z --> each head segment to a y --> each pair to an x
+
+    int pair = blockIdx.x*blockDim.x + threadIdx.x;      // which d/2 pair [0, half_dim)
+    int head = blockIdx.y;                               // which head
+    int pos  = blockIdx.z % seq_len;                     // sequence position
+    int b    = blockIdx.z / seq_len;                     // batch index
+
+    if (pair >= half_dim) return;
+
+    int base = ((b * seq_len + pos) * num_heads + head) * head_dim;
+
+    float x0 = __bfloat162float(x[base + 2*pair]);
+    float x1 = __bfloat162float(x[base + 2*pair + 1]);
+    float c  = cos_table[pos * half_dim + pair];
+    float s  = sin_table[pos * half_dim + pair];
+
+    x[base + 2*pair]     = __float2bfloat16(x0*c - x1*s);
+    x[base + 2*pair + 1] = __float2bfloat16(x0*s + x1*c);
 }
 
-// ---------------------------------------------------------------------------
-// Host launcher
-// ---------------------------------------------------------------------------
+
 extern "C"
 void launch_rope(
-        void*        x,           // bf16, modified in-place
+        void* x,           // bf16, modified in-place
         const float* cos_table,   // [seq_len, head_dim/2]
         const float* sin_table,   // [seq_len, head_dim/2]
         int batch, int seq_len, int num_heads, int head_dim,

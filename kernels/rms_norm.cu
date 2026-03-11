@@ -29,8 +29,8 @@ __global__ void rms_norm_bf16(
         const __nv_bfloat16* __restrict__ x,
         const __nv_bfloat16* __restrict__ gamma,
         __nv_bfloat16*       __restrict__ y,
-        int H,              // hidden dim (2048)
-        float eps)          // rms_norm_eps (1e-5)
+        int H, 
+        float eps)
 {
     __shared__ float sdata[RMS_BLOCK_SIZE];
     uint idx = blockIdx.x*blockDim.x + threadIdx.x;
@@ -39,35 +39,45 @@ __global__ void rms_norm_bf16(
 
     int indices_per_thread = H/RMS_BLOCK_SIZE;
 
+    uint global_element_index = blockidx.x*2048 + idx*indices_per_thread;
+    
     // First each thread take partial sum from global memory
     float sq = 0;
     #pragma unroll
     for (uint i = 0; i < indices_per_thread; i++) {
-        sq += __bfloat162float(pow(__bfloat162float(x[idx*indices_per_thread + i]), 2));
+        sq += __bfloat162float(pow(__bfloat162float(x[global_element_index + i]), 2));
     }
 
-    sdata[threadIdx.x] = sq;
-    __syncthreads();
-    for (uint offset = blockDim.x/2; offset > 0; offset >>= 1) {
-        if (threadIdx.x < offset) {
-            sdata[threadIdx.x] += sdata[offset + threadIdx.x];
+    //__syncthreads();
+    //for (uint offset = blockDim.x/2; offset > 0; offset >>= 1) {
+        //if (threadIdx.x < offset) {
+            //sdata[threadIdx.x] += sdata[offset + threadIdx.x];
+        //}
+        //__syncthreads();
+    //}
+   
+    // use warp primitives, iterative tree reduce still
+    for (int active_warps = RMS_BLOCK_SIZE; active_warps > 0; active_warps >>= 5) {
+        if (wid < active_warps) {
+            sq = sdata[threadIdx.x];
+        } else {
+            sq = 0
         }
         __syncthreads();
-    }
-    //for (int active_warps = RMS_BLOCK_SIZE/32; active_warps > 0; active_warps >>= 5) {
-        //if (warp < active_warps) {
-            //for (int offset = 16; offset > 0; offset >>= 1) {
-                //sq += __shfl_down_sync(0xffffffff, sq, offset);
-            //}
-        //}
-        //if (lane == 0) sdata[warp] = sq;
-    //}
 
+        for (uint offset = 16; offset > 0; offset >>= 1) {
+            sq += __shfl_down_sync(0xffffffff, sq, offset);
+        }
+
+        if (lane == 0 && wid < active_warps) sdata[wid] = sq;
+        __syncthreads();
+    }
+    
     float norm_val = sqrtf(sdata[0]/H + eps);
 
     #pragma unroll
     for (uint i = 0; i < indices_per_thread; i++) {
-        y[idx*indices_per_thread + i] = x[idx*indices_per_thread + i]
+        y[global_element_index + i] = x[global_element_index + i]
                                         *gamma[idx*indices_per_thread + i]
                                         /norm_val;
     }
