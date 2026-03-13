@@ -57,19 +57,19 @@ __global__ void rms_norm_bf16(
     //}
    
     // use warp primitives, iterative tree reduce still
-    for (int active_warps = RMS_BLOCK_SIZE; active_warps > 0; active_warps >>= 5) {
-        if (wid < active_warps) {
-            sq = sdata[threadIdx.x];
-        } else {
-            sq = 0
-        }
-        __syncthreads();
-
+    for (int active_warps = RMS_BLOCK_SIZE/32; active_warps > 0; active_warps >>= 5) {
         for (uint offset = 16; offset > 0; offset >>= 1) {
             sq += __shfl_down_sync(0xffffffff, sq, offset);
         }
 
         if (lane == 0 && wid < active_warps) sdata[wid] = sq;
+
+        __syncthreads();
+        if (wid < active_warps) {
+            sq = sdata[threadIdx.x];
+        } else {
+            sq = 0
+        }
         __syncthreads();
     }
     

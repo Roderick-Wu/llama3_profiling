@@ -88,42 +88,89 @@ __global__ void softmax_rows_inplace(
     // One block per (b, h, q) row; shared memory sized to blockDim.x
     extern __shared__ float sdata[];
 
+    uint wid = threadIdx.x / 32;
+    uint lane = threadIdx.x % 32;
+    
     float* row = scores + blockIdx.x * S;
 
-    // ── Pass 1: parallel max reduction ──────────────────────────────────────
+    // First get max
     float thread_max = -FLT_MAX;
     for (int i = threadIdx.x; i < S; i += blockDim.x)
         thread_max = fmaxf(thread_max, row[i]);
 
     sdata[threadIdx.x] = thread_max;
+    //__syncthreads();
+    //for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+        //if (threadIdx.x < offset)
+            //sdata[threadIdx.x] = fmaxf(sdata[threadIdx.x], sdata[threadIdx.x + offset]);
+        //__syncthreads();
+    //}
+    //float row_max = sdata[0];
+    //__syncthreads();
+
+    // warp primitives
     __syncthreads();
-    for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-        if (threadIdx.x < offset)
-            sdata[threadIdx.x] = fmaxf(sdata[threadIdx.x], sdata[threadIdx.x + offset]);
+    for (uint active_warps = blockDim.x/32; active_threads > 0; active_threads >>= 5) {
+        for (uint offset = 16; offset > 0; offset >>= 1) {
+            thread_max = fmaxf(thread_max, __shfl_down_sync(0xffffffff, thread_max, offset));
+        }
+
+        if (lane == 0 && wid < active_warps) {
+            sdata[wid] = thread_max;
+        }
         __syncthreads();
+
+        if (wid < active_warps) {
+            thread_max = sdata[threadIdx.x];
+        } else {
+            thread_max = 0;
+        }
     }
-    float row_max = sdata[0];
+
+    if (threadIdx.x == 0) sdata[0] = thread_max;
     __syncthreads();
 
-    // ── Pass 2: exp(x - max) and sum reduction ───────────────────────────────
+    float row_max = sdata[0];
+
+   
+    
+    // Compute exponents, write back to global
+    // Also reduce for max
     float thread_sum = 0.0f;
     for (int i = threadIdx.x; i < S; i += blockDim.x) {
         float e = expf(row[i] - row_max);
-        row[i]     = e;             // write exp in-place for pass 3
+        row[i] = e;
         thread_sum += e;
     }
 
     sdata[threadIdx.x] = thread_sum;
     __syncthreads();
-    for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
-        if (threadIdx.x < offset)
-            sdata[threadIdx.x] += sdata[threadIdx.x + offset];
+    //for (int offset = blockDim.x >> 1; offset > 0; offset >>= 1) {
+        //if (threadIdx.x < offset)
+            //sdata[threadIdx.x] += sdata[threadIdx.x + offset];
+        //__syncthreads();
+    //}
+    for (uint active_warps = blockDim.x/32; active_warps > 0; active_warps >>= 5) {
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            thread_sum += __shfl_down_sync(0xffffffff, thread_sum, offset);
+        }
+
+        if (wid < active_warps && lane == 0) {
+            sdata[wid] = thread_sum;
+        }
         __syncthreads();
+
+        if (wid < active_threads) {
+            thread_sum = sdata[threadIdx.x];
+        } else {
+            thread_sum = 0;
+        }
     }
-    float row_sum = sdata[0];
+    if (threadIdx.x == 0) sdata[0] = thread_sum
     __syncthreads();
 
-    // ── Pass 3: normalize ────────────────────────────────────────────────────
+    
+    // Normalize
     float inv_sum = 1.0f / row_sum;
     for (int i = threadIdx.x; i < S; i += blockDim.x)
         row[i] *= inv_sum;
@@ -143,14 +190,14 @@ __global__ void gqa_context(
         __nv_bfloat16*       __restrict__ out,     // [B, H,   S, D]
         int B, int H, int Hkv, int S, int D)
 {
-    int b       = blockIdx.z;
-    int h       = blockIdx.y;
-    int q       = blockIdx.x;
-    int kv_head = h / (H / Hkv);   // GQA: map Q head → KV head
+    int b = blockIdx.z;
+    int h = blockIdx.y;
+    int q = blockIdx.x;
+    int kv_head = h / (H / Hkv);   // GQA: map Q head to KV head
 
-    const float*         prob_row = probs + ((b * H      + h      ) * S + q) * S;
-    const __nv_bfloat16* v_mat   = V     +  (b * Hkv    + kv_head ) * S * D;
-    __nv_bfloat16*       out_row = out   + ((b * H      + h      ) * S + q) * D;
+    const float* prob_row = probs + ((b * H + h) * S + q) * S;
+    const __nv_bfloat16* v_mat = V + (b * Hkv + kv_head) * S * D;
+    __nv_bfloat16* out_row = out + ((b * H + h) * S + q) * D;
 
     // Stride loop: each thread owns one or more output dimensions d
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
@@ -162,9 +209,8 @@ __global__ void gqa_context(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Host launchers
-// ---------------------------------------------------------------------------
+
+
 extern "C"
 void launch_gqa_score(
         const void* Q, const void* K, float* scores,
@@ -188,7 +234,7 @@ void launch_softmax_rows(
         int B, int H, int S,
         cudaStream_t stream)
 {
-    int num_rows = B * H * S;
+    int num_rows = B * H * S; // Each block is one row of one token's attention output
     dim3 grid(num_rows);
     dim3 block(min(S, 256));
     softmax_rows_inplace<<<grid, block, min(S, 256) * sizeof(float), stream>>>(
